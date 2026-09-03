@@ -17,14 +17,22 @@ use zeroize::Zeroizing;
 struct Cli {
     #[arg(short, long, env = "NASLOCK_CONFIG")]
     config: Option<PathBuf>,
+    #[arg(short, long)]
+    verbose: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    Unlock { volume: String },
-    Lock { volume: String },
+    /// List configured volumes.
+    List,
+    Unlock {
+        volume: String,
+    },
+    Lock {
+        volume: String,
+    },
 }
 
 enum StoredAuth {
@@ -52,9 +60,13 @@ impl StoredAuth {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let config_path = resolve_config_path(cli.config)?;
+    if cli.verbose {
+        eprintln!("loading config {}", config_path.display());
+    }
     let cfg = config::Config::load(&config_path)?;
 
     match cli.command {
+        Command::List => list_volumes(&cfg),
         Command::Unlock { volume } => unlock_volume(&cfg, &volume),
         Command::Lock { volume } => lock_volume(&cfg, &volume),
     }
@@ -71,6 +83,17 @@ fn resolve_config_path(cli_path: Option<PathBuf>) -> Result<PathBuf> {
         }
     }
     config::default_config_path()
+}
+
+fn list_volumes(cfg: &config::Config) -> Result<()> {
+    let mut names: Vec<_> = cfg.volume.keys().collect();
+    names.sort_unstable();
+
+    for name in names {
+        println!("{}", name);
+    }
+
+    Ok(())
 }
 
 fn unlock_volume(cfg: &config::Config, volume_name: &str) -> Result<()> {

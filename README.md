@@ -22,6 +22,8 @@ Default config location:
 
 Override with `NASLOCK_CONFIG` or `--config`. If `.naslock.conf` exists in the current directory, it takes precedence.
 
+Use `-v` / `--verbose` to print the selected config path while it is loaded.
+
 See `config.example.toml` for a full example.
 
 ### KeePass entry selectors
@@ -35,7 +37,8 @@ Entries are referenced by **title** or **UUID**:
 ## Usage
 
 ```bash
-naslock unlock tank-media
+naslock list
+naslock -v unlock tank-media
 naslock lock tank-media
 ```
 
