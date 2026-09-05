@@ -62,14 +62,23 @@ Download the latest release asset for your platform and verify its `.sha256` che
 
 ## TrueNAS API notes
 
-This uses the REST v2.0 endpoint:
+This uses the REST v2.0 endpoints:
 
 ```
 POST /api/v2.0/pool/dataset/unlock
 POST /api/v2.0/pool/dataset/lock
 ```
 
-On newer TrueNAS releases the REST API is deprecated but still works; if it is disabled in your environment you may need to enable it or switch to the WebSocket API in the future.
+Newer TrueNAS REST schemas, including the 25.10 API, use `options` instead of
+the legacy `unlock_options` / `lock_options` wrapper names. naslock sends the
+current schema first and makes one safe fallback to the legacy schema only when the
+server rejects `options` as an unexpected attribute (HTTP 400). A validation
+rejection occurs before the unlock or lock job is accepted, so this does not
+blindly retry a potentially running job.
+
+The REST API was deprecated in TrueNAS 25.04 and removed in TrueNAS 26. This
+compatibility layer supports legacy and current REST schemas through 25.10; a
+future WebSocket JSON-RPC transport is required for TrueNAS 26 and later.
 
 ## Build
 
