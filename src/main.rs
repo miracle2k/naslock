@@ -144,6 +144,7 @@ fn unlock_volume(cfg: &config::Config, volume_name: &str) -> Result<()> {
         &volume.dataset,
         unlock_secret,
         options,
+        transport_config(nas),
     )?;
 
     if !result.failed.is_empty() {
@@ -154,8 +155,12 @@ fn unlock_volume(cfg: &config::Config, volume_name: &str) -> Result<()> {
     }
 
     if let Some(job_id) = result.job_id {
-        let job = truenas::wait_for_job(&client, &base_url, stored_auth.as_auth(), job_id)?;
-        println!("unlock complete (job id: {})", job.id);
+        if result.wait_for_job {
+            let job = truenas::wait_for_job(&client, &base_url, stored_auth.as_auth(), job_id)?;
+            println!("unlock complete (job id: {})", job.id);
+        } else {
+            println!("unlock request accepted (job id: {})", job_id);
+        }
         return Ok(());
     }
 
@@ -202,11 +207,16 @@ fn lock_volume(cfg: &config::Config, volume_name: &str) -> Result<()> {
         stored_auth.as_auth(),
         &volume.dataset,
         volume.lock_force_umount,
+        transport_config(nas),
     )?;
 
     if let Some(job_id) = result.job_id {
-        let job = truenas::wait_for_job(&client, &base_url, stored_auth.as_auth(), job_id)?;
-        println!("lock complete (job id: {})", job.id);
+        if result.wait_for_job {
+            let job = truenas::wait_for_job(&client, &base_url, stored_auth.as_auth(), job_id)?;
+            println!("lock complete (job id: {})", job.id);
+        } else {
+            println!("lock request accepted (job id: {})", job_id);
+        }
         return Ok(());
     }
 
@@ -222,6 +232,15 @@ fn lock_volume(cfg: &config::Config, volume_name: &str) -> Result<()> {
 
     println!("lock request accepted");
     Ok(())
+}
+
+fn transport_config(nas: &config::NasConfig) -> truenas::TransportConfig<'_> {
+    truenas::TransportConfig {
+        protocol: nas.protocol,
+        rest_schema: nas.rest_schema,
+        websocket_api_version: nas.websocket_api_version.as_str(),
+        skip_tls_verify: nas.skip_tls_verify,
+    }
 }
 
 fn load_auth(store: &keepass_store::KeePassStore, nas: &config::NasConfig) -> Result<StoredAuth> {

@@ -1,8 +1,10 @@
+mod websocket;
+
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, ClientBuilder};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 use url::Url;
@@ -31,9 +33,61 @@ pub enum Auth<'a> {
     },
 }
 
+/// Selects how naslock connects to the TrueNAS API.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportProtocol {
+    /// Try the current JSON-RPC WebSocket API, then safely fall back to REST
+    /// only if the WebSocket connection itself cannot be established.
+    #[default]
+    Auto,
+    /// Use the legacy REST v2 API only.
+    Rest,
+    /// Use the current JSON-RPC WebSocket API only.
+    #[serde(alias = "ws", alias = "web_socket")]
+    Websocket,
+}
+
+/// Selects the REST request-wrapper format when REST is used.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RestSchema {
+    /// Try the current `options` wrapper, then use the legacy wrapper only
+    /// after a clear request-validation rejection.
+    #[default]
+    Auto,
+    /// Use the current `options` wrapper only.
+    #[serde(alias = "modern", alias = "new")]
+    Current,
+    /// Use the historical `unlock_options` / `lock_options` wrappers only.
+    Legacy,
+}
+
+#[derive(Clone, Copy)]
+pub struct TransportConfig<'a> {
+    pub protocol: TransportProtocol,
+    pub rest_schema: RestSchema,
+    pub websocket_api_version: &'a str,
+    pub skip_tls_verify: bool,
+}
+
+impl<'a> Default for TransportConfig<'a> {
+    fn default() -> Self {
+        Self {
+            protocol: TransportProtocol::Auto,
+            rest_schema: RestSchema::Auto,
+            websocket_api_version: "current",
+            skip_tls_verify: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct UnlockResult {
     pub job_id: Option<i64>,
+    /// REST responses may return a job id that must be polled. JSON-RPC job
+    /// calls resolve with their final result and leave this false.
+    pub wait_for_job: bool,
     pub unlocked: Vec<String>,
     pub failed: Vec<(String, String)>,
     pub message: Option<String>,
@@ -42,6 +96,9 @@ pub struct UnlockResult {
 #[derive(Default)]
 pub struct LockResult {
     pub job_id: Option<i64>,
+    /// REST responses may return a job id that must be polled. JSON-RPC job
+    /// calls resolve with their final result and leave this false.
+    pub wait_for_job: bool,
     pub locked: bool,
     pub message: Option<String>,
 }
@@ -59,7 +116,7 @@ pub struct JobInfo {
 pub fn build_client(skip_tls_verify: bool) -> Result<Client> {
     let mut builder = ClientBuilder::new()
         .timeout(Duration::from_secs(30))
-        .user_agent("naslock/0.1");
+        .user_agent(concat!("naslock/", env!("CARGO_PKG_VERSION")));
     if skip_tls_verify {
         builder = builder.danger_accept_invalid_certs(true);
     }
@@ -68,7 +125,11 @@ pub fn build_client(skip_tls_verify: bool) -> Result<Client> {
 
 pub fn parse_base_url(host: &str) -> Result<Url> {
     let trimmed = host.trim();
-    let mut host = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let mut host = if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("ws://")
+        || trimmed.starts_with("wss://")
+    {
         trimmed.to_string()
     } else {
         format!("https://{}", trimmed)
@@ -77,10 +138,27 @@ pub fn parse_base_url(host: &str) -> Result<Url> {
         host.pop();
     }
     let mut url = Url::parse(&host).context("invalid NAS host URL")?;
+    match url.scheme() {
+        "http" | "https" | "ws" | "wss" => {}
+        scheme => bail!("unsupported NAS host URL scheme: {}", scheme),
+    }
     url.set_path("/");
     url.set_query(None);
     url.set_fragment(None);
     Ok(url)
+}
+
+fn rest_api_url(base_url: &Url, path: &str) -> Result<Url> {
+    let mut url = base_url.clone();
+    let scheme = match url.scheme() {
+        "http" | "https" => url.scheme().to_string(),
+        "ws" => "http".to_string(),
+        "wss" => "https".to_string(),
+        scheme => bail!("unsupported NAS host URL scheme: {}", scheme),
+    };
+    url.set_scheme(&scheme)
+        .map_err(|_| anyhow::anyhow!("failed to convert NAS URL to REST"))?;
+    url.join(path).context("failed to build REST API URL")
 }
 
 pub fn unlock_dataset(
@@ -90,13 +168,74 @@ pub fn unlock_dataset(
     dataset: &str,
     secret: UnlockSecret<'_>,
     options: UnlockOptions,
+    transport: TransportConfig<'_>,
 ) -> Result<UnlockResult> {
-    let url = base_url
-        .join("api/v2.0/pool/dataset/unlock")
-        .context("failed to build API URL")?;
+    match transport.protocol {
+        TransportProtocol::Rest => unlock_dataset_rest(
+            client,
+            base_url,
+            auth,
+            dataset,
+            secret,
+            options,
+            transport.rest_schema,
+        ),
+        TransportProtocol::Websocket => {
+            let mut connection = websocket::connect(
+                base_url,
+                transport.websocket_api_version,
+                transport.skip_tls_verify,
+            )?;
+            websocket::unlock_dataset(&mut connection, auth, dataset, secret, options)
+        }
+        TransportProtocol::Auto => {
+            // A failed WebSocket connection has not dispatched an API method, so falling
+            // back to REST is safe. Once a socket is connected, do not cross-transport
+            // retry a mutating operation: its outcome could be ambiguous.
+            let mut connection = match websocket::connect(
+                base_url,
+                transport.websocket_api_version,
+                transport.skip_tls_verify,
+            ) {
+                Ok(connection) => connection,
+                Err(websocket_error) => {
+                    return unlock_dataset_rest(
+                        client,
+                        base_url,
+                        auth,
+                        dataset,
+                        secret,
+                        options,
+                        transport.rest_schema,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "WebSocket API connection failed ({}); REST fallback also failed",
+                            websocket_error
+                        )
+                    });
+                }
+            };
+            websocket::unlock_dataset(&mut connection, auth, dataset, secret, options)
+        }
+    }
+}
 
-    // Newer TrueNAS REST schemas use `options`. Older releases reject it
-    // during request validation and require `unlock_options`.
+fn unlock_dataset_rest(
+    client: &Client,
+    base_url: &Url,
+    auth: Auth<'_>,
+    dataset: &str,
+    secret: UnlockSecret<'_>,
+    options: UnlockOptions,
+    rest_schema: RestSchema,
+) -> Result<UnlockResult> {
+    let url = rest_api_url(base_url, "api/v2.0/pool/dataset/unlock")?;
+    let initial_schema = match rest_schema {
+        RestSchema::Legacy => RequestSchema::Legacy,
+        RestSchema::Auto | RestSchema::Current => RequestSchema::Current,
+    };
+
     let response = send_unlock_request(
         client,
         url.clone(),
@@ -104,11 +243,14 @@ pub fn unlock_dataset(
         dataset,
         secret,
         options,
-        RequestSchema::Current,
+        initial_schema,
     )?;
     let response = if response.status.is_success() {
         response
-    } else if has_unexpected_attribute_error(response.status, &response.text, "options") {
+    } else if rest_schema == RestSchema::Auto
+        && initial_schema == RequestSchema::Current
+        && has_unexpected_attribute_error(response.status, &response.text, "options")
+    {
         let legacy_response = send_unlock_request(
             client,
             url,
@@ -126,7 +268,9 @@ pub fn unlock_dataset(
         return Err(api_error(response.status, &response.text));
     };
 
-    parse_unlock_response(&response.text)
+    let mut result = parse_unlock_response(&response.text)?;
+    result.wait_for_job = result.job_id.is_some();
+    Ok(result)
 }
 
 pub fn lock_dataset(
@@ -135,24 +279,82 @@ pub fn lock_dataset(
     auth: Auth<'_>,
     dataset: &str,
     force_umount: bool,
+    transport: TransportConfig<'_>,
 ) -> Result<LockResult> {
-    let url = base_url
-        .join("api/v2.0/pool/dataset/lock")
-        .context("failed to build API URL")?;
+    match transport.protocol {
+        TransportProtocol::Rest => lock_dataset_rest(
+            client,
+            base_url,
+            auth,
+            dataset,
+            force_umount,
+            transport.rest_schema,
+        ),
+        TransportProtocol::Websocket => {
+            let mut connection = websocket::connect(
+                base_url,
+                transport.websocket_api_version,
+                transport.skip_tls_verify,
+            )?;
+            websocket::lock_dataset(&mut connection, auth, dataset, force_umount)
+        }
+        TransportProtocol::Auto => {
+            let mut connection = match websocket::connect(
+                base_url,
+                transport.websocket_api_version,
+                transport.skip_tls_verify,
+            ) {
+                Ok(connection) => connection,
+                Err(websocket_error) => {
+                    return lock_dataset_rest(
+                        client,
+                        base_url,
+                        auth,
+                        dataset,
+                        force_umount,
+                        transport.rest_schema,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "WebSocket API connection failed ({}); REST fallback also failed",
+                            websocket_error
+                        )
+                    });
+                }
+            };
+            websocket::lock_dataset(&mut connection, auth, dataset, force_umount)
+        }
+    }
+}
 
-    // Keep lock behavior in step with unlock: current REST uses `options`,
-    // while older releases validate against `lock_options`.
+fn lock_dataset_rest(
+    client: &Client,
+    base_url: &Url,
+    auth: Auth<'_>,
+    dataset: &str,
+    force_umount: bool,
+    rest_schema: RestSchema,
+) -> Result<LockResult> {
+    let url = rest_api_url(base_url, "api/v2.0/pool/dataset/lock")?;
+    let initial_schema = match rest_schema {
+        RestSchema::Legacy => RequestSchema::Legacy,
+        RestSchema::Auto | RestSchema::Current => RequestSchema::Current,
+    };
+
     let response = send_lock_request(
         client,
         url.clone(),
         auth,
         dataset,
         force_umount,
-        RequestSchema::Current,
+        initial_schema,
     )?;
     let response = if response.status.is_success() {
         response
-    } else if has_unexpected_attribute_error(response.status, &response.text, "options") {
+    } else if rest_schema == RestSchema::Auto
+        && initial_schema == RequestSchema::Current
+        && has_unexpected_attribute_error(response.status, &response.text, "options")
+    {
         let legacy_response = send_lock_request(
             client,
             url,
@@ -169,7 +371,9 @@ pub fn lock_dataset(
         return Err(api_error(response.status, &response.text));
     };
 
-    parse_lock_response(&response.text)
+    let mut result = parse_lock_response(&response.text)?;
+    result.wait_for_job = result.job_id.is_some();
+    Ok(result)
 }
 
 pub fn wait_for_job(
@@ -219,7 +423,7 @@ pub fn wait_for_job(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestSchema {
     Current,
     Legacy,
@@ -290,21 +494,7 @@ fn build_unlock_request<'dataset, 'secret>(
     secret: UnlockSecret<'secret>,
     options: UnlockOptions,
 ) -> UnlockRequest<'dataset, 'secret> {
-    let (passphrase, key) = match secret {
-        UnlockSecret::Passphrase(value) => (Some(value), None),
-        UnlockSecret::Key(value) => (None, Some(value)),
-    };
-    let options_body = UnlockOptionsBody {
-        recursive: options.recursive,
-        force: options.force,
-        toggle_attachments: options.toggle_attachments,
-        key_file: false,
-        datasets: vec![UnlockDataset {
-            name: dataset,
-            passphrase,
-            key,
-        }],
-    };
+    let options_body = build_unlock_options_body(dataset, secret, options);
 
     match schema {
         RequestSchema::Current => UnlockRequest {
@@ -317,6 +507,29 @@ fn build_unlock_request<'dataset, 'secret>(
             unlock_options: Some(options_body),
             options: None,
         },
+    }
+}
+
+fn build_unlock_options_body<'dataset, 'secret>(
+    dataset: &'dataset str,
+    secret: UnlockSecret<'secret>,
+    options: UnlockOptions,
+) -> UnlockOptionsBody<'dataset, 'secret> {
+    let (passphrase, key) = match secret {
+        UnlockSecret::Passphrase(value) => (Some(value), None),
+        UnlockSecret::Key(value) => (None, Some(value)),
+    };
+
+    UnlockOptionsBody {
+        recursive: options.recursive,
+        force: options.force,
+        toggle_attachments: options.toggle_attachments,
+        key_file: false,
+        datasets: vec![UnlockDataset {
+            name: dataset,
+            passphrase,
+            key,
+        }],
     }
 }
 
@@ -333,7 +546,7 @@ fn send_lock_request(
 }
 
 fn build_lock_request(schema: RequestSchema, dataset: &str, force_umount: bool) -> LockRequest<'_> {
-    let options = LockOptionsBody { force_umount };
+    let options = build_lock_options_body(force_umount);
 
     match schema {
         RequestSchema::Current => LockRequest {
@@ -347,6 +560,10 @@ fn build_lock_request(schema: RequestSchema, dataset: &str, force_umount: bool) 
             options: None,
         },
     }
+}
+
+fn build_lock_options_body(force_umount: bool) -> LockOptionsBody {
+    LockOptionsBody { force_umount }
 }
 
 fn send_post_json<T: Serialize>(
@@ -542,9 +759,7 @@ fn apply_auth(
 }
 
 fn get_job(client: &Client, base_url: &Url, auth: Auth<'_>, job_id: i64) -> Result<JobInfo> {
-    let url = base_url
-        .join("api/v2.0/core/get_jobs")
-        .context("failed to build jobs API URL")?;
+    let url = rest_api_url(base_url, "api/v2.0/core/get_jobs")?;
 
     let post_result = fetch_job_via_post(client, url.clone(), auth, job_id);
     if let Ok(job) = post_result {
@@ -671,6 +886,51 @@ fn parse_job_info(value: &Value) -> Option<JobInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    fn read_http_request(stream: &mut TcpStream) -> (String, String) {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 1024];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "connection closed before HTTP headers arrived");
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+
+        let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "connection closed before HTTP body arrived");
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+
+        let request = String::from_utf8(bytes).unwrap();
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        (headers.to_string(), body.to_string())
+    }
+
+    fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    }
 
     fn sample_unlock_options() -> UnlockOptions {
         UnlockOptions {
@@ -792,5 +1052,53 @@ mod tests {
             r#"{"message":"Invalid unlock key"}"#,
             "options"
         ));
+    }
+
+    #[test]
+    fn auto_transport_falls_back_to_rest_before_dispatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut websocket_probe, _) = listener.accept().unwrap();
+            let (headers, _) = read_http_request(&mut websocket_probe);
+            assert!(headers.starts_with("GET /api/current HTTP/1.1"));
+            send_http_response(&mut websocket_probe, "404 Not Found", "");
+
+            let (mut rest_request, _) = listener.accept().unwrap();
+            let (headers, body) = read_http_request(&mut rest_request);
+            assert!(headers.starts_with("POST /api/v2.0/pool/dataset/unlock HTTP/1.1"));
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert!(body.get("options").is_some());
+            assert!(body.get("unlock_options").is_none());
+            send_http_response(
+                &mut rest_request,
+                "200 OK",
+                r#"{"unlocked":["tank/secure"],"failed":{}}"#,
+            );
+        });
+
+        let base_url = Url::parse(&format!("http://{}/", address)).unwrap();
+        let client = build_client(false).unwrap();
+        let result = unlock_dataset(
+            &client,
+            &base_url,
+            Auth::Basic {
+                username: "naslock",
+                password: "password",
+            },
+            "tank/secure",
+            UnlockSecret::Passphrase("secret"),
+            sample_unlock_options(),
+            TransportConfig {
+                protocol: TransportProtocol::Auto,
+                rest_schema: RestSchema::Auto,
+                websocket_api_version: "current",
+                skip_tls_verify: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.unlocked, ["tank/secure"]);
+        server.join().unwrap();
     }
 }

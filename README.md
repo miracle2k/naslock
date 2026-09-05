@@ -10,7 +10,7 @@ Unlock and lock TrueNAS/FreeNAS encrypted datasets using secrets stored in a Kee
 2. Opens the KeePass database and reads:
    - NAS auth credentials (username/password or API key).
    - Dataset unlock secret (passphrase or key).
-3. Calls the TrueNAS REST API to unlock or lock a dataset.
+3. Calls the appropriate TrueNAS API transport to unlock or lock a dataset.
 
 ## Config
 
@@ -25,6 +25,33 @@ Override with `NASLOCK_CONFIG` or `--config`. If `.naslock.conf` exists in the c
 Use `-v` / `--verbose` to print the selected config path while it is loaded.
 
 See `config.example.toml` for a full example.
+
+### Transport selection
+
+Each `[nas]` entry can choose its API transport:
+
+```toml
+# Defaults shown
+protocol = "auto"                 # auto | websocket | rest
+rest_schema = "auto"              # auto | current | legacy (REST only)
+websocket_api_version = "current" # or an endpoint pin such as "v26.0"
+```
+
+`protocol = "auto"` is the default. It probes the versioned JSON-RPC WebSocket
+endpoint at `/api/current` first. If the WebSocket connection cannot be
+established, it safely falls back to REST before any unlock or lock request is
+sent. It never retries a mutating operation across transports after a socket
+has connected, because a timeout or connection failure at that point could
+leave the job running.
+
+Use `protocol = "websocket"` to require JSON-RPC over WebSocket, or
+`protocol = "rest"` for a legacy appliance. `rest_schema = "auto"` tries the
+new REST wrapper first and falls back only after an explicit validation error;
+use `current` or `legacy` to pin that behavior for a known appliance.
+
+`websocket_api_version` pins only the WebSocket endpoint path. Keep `current`
+for seamless upgrades; a version pin is an advanced escape hatch, not the
+normal way to select a transport.
 
 ### KeePass entry selectors
 
@@ -60,25 +87,31 @@ iwr https://raw.githubusercontent.com/miracle2k/naslock/main/install.ps1 -useb |
 
 Download the latest release asset for your platform and verify its `.sha256` checksum.
 
-## TrueNAS API notes
+## TrueNAS API compatibility
 
-This uses the REST v2.0 endpoints:
+naslock supports both API generations:
 
-```
-POST /api/v2.0/pool/dataset/unlock
-POST /api/v2.0/pool/dataset/lock
-```
+- **Legacy REST v2**: `POST /api/v2.0/pool/dataset/{unlock,lock}`. Newer REST
+  schemas use `options`; older schemas use `unlock_options` / `lock_options`.
+- **Versioned JSON-RPC WebSocket**: `/api/current`, using
+  `pool.dataset.unlock` and `pool.dataset.lock`. This is the required transport
+  in TrueNAS 26, where REST was removed.
 
-Newer TrueNAS REST schemas, including the 25.10 API, use `options` instead of
-the legacy `unlock_options` / `lock_options` wrapper names. naslock sends the
-current schema first and makes one safe fallback to the legacy schema only when the
-server rejects `options` as an unexpected attribute (HTTP 400). A validation
-rejection occurs before the unlock or lock job is accepted, so this does not
-blindly retry a potentially running job.
+TrueNAS introduced the versioned WebSocket API and deprecated REST in 25.04;
+REST was removed in 26. In auto mode, capability detection—not a brittle server
+version comparison—selects the transport, so an appliance can move from 25.x
+to 26 without changing its naslock configuration.
 
-The REST API was deprecated in TrueNAS 25.04 and removed in TrueNAS 26. This
-compatibility layer supports legacy and current REST schemas through 25.10; a
-future WebSocket JSON-RPC transport is required for TrueNAS 26 and later.
+Basic authentication uses `auth.login_ex` on the WebSocket API, with a legacy
+password-auth fallback for transitional servers. API-key authentication uses
+`auth.login_with_api_key`, which remains compatible through TrueNAS 26 (it is
+deprecated upstream for a later release). Use HTTPS/WSS for credentials;
+`skip_tls_verify` applies to both transports and should be used only for
+deliberately trusted self-signed systems.
+
+References: [TrueNAS JSON-RPC API](https://api.truenas.com/v26.0/jsonrpc.html),
+[pool.dataset.unlock](https://api.truenas.com/v26.0/api_methods_pool.dataset.unlock.html),
+and [TrueNAS REST deprecation](https://www.truenas.com/docs/scale/26/gettingstarted/deprecations/).
 
 ## Build
 

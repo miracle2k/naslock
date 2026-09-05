@@ -4,6 +4,14 @@ path = "/path/to/passwords.kdbx"
 
 [nas."home"]
 host = "https://truenas.local"
+# auto tries /api/current over WebSocket, then safely falls back to REST v2.
+# Use "rest" or "websocket" to force one transport.
+protocol = "auto"
+# Only used with REST: auto | current | legacy.
+rest_schema = "auto"
+# Optional WebSocket endpoint pin; use "current" for capability-based upgrades.
+# websocket_api_version = "v26.0"
+websocket_api_version = "current"
 auth_method = "basic" # or "api_key"
 auth_entry = "NAS Login"
 username_field = "UserName"

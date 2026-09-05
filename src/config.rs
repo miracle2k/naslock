@@ -1,3 +1,4 @@
+use crate::truenas::{RestSchema, TransportProtocol};
 use anyhow::{Context, Result};
 use directories::BaseDirs;
 use serde::Deserialize;
@@ -31,6 +32,16 @@ pub enum AuthMethod {
 #[derive(Debug, Deserialize)]
 pub struct NasConfig {
     pub host: String,
+    #[serde(default)]
+    pub protocol: TransportProtocol,
+    #[serde(default)]
+    pub rest_schema: RestSchema,
+    #[serde(
+        default = "default_websocket_api_version",
+        alias = "api_version",
+        alias = "websocket_version"
+    )]
+    pub websocket_api_version: String,
     pub auth_entry: String,
     #[serde(default = "default_auth_method")]
     pub auth_method: AuthMethod,
@@ -116,6 +127,10 @@ impl Config {
     }
 }
 
+fn default_websocket_api_version() -> String {
+    "current".to_string()
+}
+
 fn default_auth_method() -> AuthMethod {
     AuthMethod::Basic
 }
@@ -138,4 +153,42 @@ fn default_recursive() -> bool {
 
 fn default_toggle_attachments() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nas_transport_defaults_to_capability_detection() {
+        let nas: NasConfig = toml::from_str(
+            r#"
+            host = "https://truenas.example"
+            auth_entry = "NAS Login"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(nas.protocol, TransportProtocol::Auto);
+        assert_eq!(nas.rest_schema, RestSchema::Auto);
+        assert_eq!(nas.websocket_api_version, "current");
+    }
+
+    #[test]
+    fn nas_transport_accepts_explicit_overrides() {
+        let nas: NasConfig = toml::from_str(
+            r#"
+            host = "https://truenas.example"
+            auth_entry = "NAS Login"
+            protocol = "websocket"
+            rest_schema = "legacy"
+            api_version = "v26.0"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(nas.protocol, TransportProtocol::Websocket);
+        assert_eq!(nas.rest_schema, RestSchema::Legacy);
+        assert_eq!(nas.websocket_api_version, "v26.0");
+    }
 }
