@@ -49,10 +49,18 @@ pub(super) fn connect(
     let (socket, _) = client_tls_with_config(url.as_str(), stream, None, connector)
         .map_err(|error| anyhow::anyhow!("WebSocket handshake failed: {}", error))?;
 
-    Ok(WebSocketClient {
+    let mut client = WebSocketClient {
         socket,
         next_request_id: 1,
-    })
+    };
+    // TrueNAS defaults WebSocket sessions to legacy job behavior. The official
+    // client negotiates this immediately after connecting; without it, current
+    // servers do not use their normal current-API job semantics.
+    client
+        .configure_session()
+        .map_err(anyhow::Error::new)
+        .context("failed to negotiate TrueNAS WebSocket session options")?;
+    Ok(client)
 }
 
 pub(super) fn unlock_dataset(
@@ -83,6 +91,18 @@ pub(super) fn lock_dataset(
 }
 
 impl WebSocketClient {
+    fn configure_session(&mut self) -> std::result::Result<(), RpcError> {
+        self.call(
+            "core.set_options",
+            json!([{
+                "legacy_jobs": false,
+                "private_methods": false,
+                "py_exceptions": false,
+            }]),
+        )?;
+        Ok(())
+    }
+
     fn authenticate(&mut self, auth: Auth<'_>) -> Result<()> {
         match auth {
             Auth::Basic { username, password } => self.authenticate_password(username, password),
@@ -98,9 +118,11 @@ impl WebSocketClient {
             "mechanism": "PASSWORD_PLAIN",
             "username": username,
             "password": password,
+            // `reconnect_token` was added in TrueNAS 26. Omitting it keeps
+            // this request valid for current 25.x servers and uses its false
+            // default on 26+.
             "login_options": {
                 "user_info": false,
-                "reconnect_token": false,
             },
         }]);
 
@@ -157,14 +179,14 @@ impl WebSocketClient {
                 .map_err(|error| RpcError::Transport(error.to_string()))?;
             match message {
                 Message::Text(text) => {
-                    if let Some(result) = parse_rpc_response(text.as_str(), request_id)? {
+                    if let Some(result) = parse_rpc_response(text.as_str(), request_id, method)? {
                         return Ok(result);
                     }
                 }
                 Message::Binary(bytes) => {
                     let text = std::str::from_utf8(&bytes)
                         .map_err(|error| RpcError::Protocol(error.to_string()))?;
-                    if let Some(result) = parse_rpc_response(text, request_id)? {
+                    if let Some(result) = parse_rpc_response(text, request_id, method)? {
                         return Ok(result);
                     }
                 }
@@ -243,7 +265,11 @@ fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
         .with_context(|| format!("failed to connect to WebSocket host {}:{}", host, port))
 }
 
-fn parse_rpc_response(text: &str, request_id: u64) -> std::result::Result<Option<Value>, RpcError> {
+fn parse_rpc_response(
+    text: &str,
+    request_id: u64,
+    method: &str,
+) -> std::result::Result<Option<Value>, RpcError> {
     let response: Value = serde_json::from_str(text)
         .map_err(|error| RpcError::Protocol(format!("invalid JSON-RPC response: {}", error)))?;
     if response.get("id").and_then(Value::as_u64) != Some(request_id) {
@@ -254,13 +280,14 @@ fn parse_rpc_response(text: &str, request_id: u64) -> std::result::Result<Option
 
     if let Some(error) = response.get("error") {
         return Err(RpcError::Remote {
+            method: method.to_string(),
             code: error.get("code").and_then(Value::as_i64),
             message: error
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown remote error")
                 .to_string(),
-            details: error.get("data").map(Value::to_string),
+            details: error.get("data").map(summarize_error_data),
         });
     }
 
@@ -276,19 +303,38 @@ enum RpcError {
     Transport(String),
     Protocol(String),
     Remote {
+        method: String,
         code: Option<i64>,
         message: String,
         details: Option<String>,
     },
 }
 
+pub(super) fn is_invalid_params_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RpcError>()
+        .is_some_and(RpcError::is_invalid_params)
+}
+
 impl RpcError {
+    fn is_invalid_params(&self) -> bool {
+        matches!(
+            self,
+            Self::Remote {
+                method,
+                code: Some(-32602),
+                ..
+            } if matches!(method.as_str(), "pool.dataset.unlock" | "pool.dataset.lock")
+        )
+    }
+
     fn is_method_not_found(&self) -> bool {
         match self {
             Self::Remote {
                 code,
                 message,
                 details,
+                ..
             } => {
                 *code == Some(-32601)
                     || contains_method_not_found(message)
@@ -303,17 +349,108 @@ fn contains_method_not_found(value: &str) -> bool {
     value.to_ascii_lowercase().contains("method not found")
 }
 
+fn summarize_error_data(value: &Value) -> String {
+    let mut value = value.clone();
+    redact_sensitive_values(&mut value);
+    let serialized = value.to_string();
+    let mut characters = serialized.chars();
+    let mut summary: String = characters.by_ref().take(2048).collect();
+    if characters.next().is_some() {
+        summary.push('…');
+    }
+    summary
+}
+
+fn redact_sensitive_values(value: &mut Value) {
+    match value {
+        Value::Object(values) => {
+            for (key, value) in values {
+                if is_unsafe_diagnostic_key(key) {
+                    *value = Value::String("<omitted>".to_string());
+                } else if is_sensitive_key(key) {
+                    *value = Value::String("<redacted>".to_string());
+                } else {
+                    redact_sensitive_values(value);
+                }
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                redact_sensitive_values(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_unsafe_diagnostic_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        // TrueNAS validation traces can embed the original request, including
+        // passwords and passphrases, in formatted stack frames and locals.
+        "trace"
+            | "stack"
+            | "stacktrace"
+            | "frames"
+            | "formatted"
+            | "locals"
+            | "args"
+            | "kwargs"
+            | "input"
+            | "request"
+            | "response"
+            | "payload"
+            | "body"
+    )
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "password"
+            | "passphrase"
+            | "key"
+            | "api_key"
+            | "token"
+            | "secret"
+            | "params"
+            | "credentials"
+            | "login_data"
+            | "authorization"
+    ) || key.ends_with("_key")
+        || key.ends_with("_token")
+        || key.ends_with("_secret")
+}
+
 impl fmt::Display for RpcError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transport(message) => write!(formatter, "WebSocket transport error: {}", message),
             Self::Protocol(message) => write!(formatter, "WebSocket protocol error: {}", message),
-            Self::Remote { code, message, .. } => {
+            Self::Remote {
+                method,
+                code,
+                message,
+                details,
+            } => {
                 if let Some(code) = code {
-                    write!(formatter, "TrueNAS JSON-RPC error {}: {}", code, message)
+                    write!(
+                        formatter,
+                        "TrueNAS JSON-RPC error {} from {}: {}",
+                        code, method, message
+                    )?;
                 } else {
-                    write!(formatter, "TrueNAS JSON-RPC error: {}", message)
+                    write!(
+                        formatter,
+                        "TrueNAS JSON-RPC error from {}: {}",
+                        method, message
+                    )?;
                 }
+                if let Some(details) = details {
+                    write!(formatter, " ({})", details)?;
+                }
+                Ok(())
             }
         }
     }
@@ -354,6 +491,79 @@ mod tests {
             .unwrap();
     }
 
+    fn negotiate_current_api_options(socket: &mut WebSocket<TcpStream>) {
+        let options = receive_json(socket);
+        assert_eq!(options["method"], "core.set_options");
+        assert_eq!(
+            options["params"],
+            json!([{
+                "legacy_jobs": false,
+                "private_methods": false,
+                "py_exceptions": false,
+            }])
+        );
+        send_result(
+            socket,
+            &options["id"],
+            json!({
+                "legacy_jobs": false,
+                "private_methods": false,
+                "py_exceptions": false,
+            }),
+        );
+    }
+
+    #[test]
+    fn error_details_redact_unlock_secrets() {
+        let details = summarize_error_data(&json!({
+            "reason": "Invalid params",
+            "passphrase": "secret",
+            "nested": { "key": "raw-key", "api_token": "token" },
+        }));
+
+        assert!(details.contains("Invalid params"));
+        assert!(!details.contains("secret"));
+        assert!(!details.contains("raw-key"));
+        assert!(!details.contains(r#""token""#));
+        assert!(details.contains(r#""api_token":"<redacted>""#));
+    }
+
+    #[test]
+    fn error_details_omit_server_traces_and_raw_request_parameters() {
+        let details = summarize_error_data(&json!({
+            "reason": "Invalid params",
+            "trace": {
+                "formatted": "password='secret'",
+                "frames": [{ "locals": { "params": "passphrase='secret'" } }],
+            },
+            "params": { "password": "secret" },
+        }));
+
+        assert!(details.contains("Invalid params"));
+        assert!(!details.contains("secret"));
+        assert!(details.contains(r#""trace":"<omitted>""#));
+        assert!(details.contains(r#""params":"<redacted>""#));
+    }
+
+    #[test]
+    fn invalid_params_fallback_is_limited_to_dataset_mutations() {
+        let unlock_error = RpcError::Remote {
+            method: "pool.dataset.unlock".to_string(),
+            code: Some(-32602),
+            message: "Invalid params".to_string(),
+            details: None,
+        };
+        let authentication_error = RpcError::Remote {
+            method: "auth.login_ex".to_string(),
+            code: Some(-32602),
+            message: "Invalid params".to_string(),
+            details: None,
+        };
+
+        assert!(unlock_error.is_invalid_params());
+        assert!(!authentication_error.is_invalid_params());
+    }
+
     #[test]
     fn websocket_endpoint_uses_current_or_explicit_api_version() {
         let base_url = Url::parse("https://truenas.example:8443/").unwrap();
@@ -377,10 +587,16 @@ mod tests {
     #[test]
     fn auto_transport_authenticates_and_unlocks_over_websocket() {
         let (base_url, server) = start_websocket_server(|mut socket| {
+            negotiate_current_api_options(&mut socket);
+
             let login = receive_json(&mut socket);
             assert_eq!(login["method"], "auth.login_ex");
             assert_eq!(login["params"][0]["mechanism"], "PASSWORD_PLAIN");
             assert_eq!(login["params"][0]["username"], "naslock");
+            assert_eq!(
+                login["params"][0]["login_options"],
+                json!({ "user_info": false })
+            );
             send_result(
                 &mut socket,
                 &login["id"],
@@ -430,8 +646,14 @@ mod tests {
     #[test]
     fn websocket_password_auth_falls_back_for_transitional_servers() {
         let (base_url, server) = start_websocket_server(|mut socket| {
+            negotiate_current_api_options(&mut socket);
+
             let login_ex = receive_json(&mut socket);
             assert_eq!(login_ex["method"], "auth.login_ex");
+            assert_eq!(
+                login_ex["params"][0]["login_options"],
+                json!({ "user_info": false })
+            );
             socket
                 .send(Message::text(
                     json!({
@@ -483,6 +705,8 @@ mod tests {
     #[test]
     fn websocket_api_key_authentication_is_supported() {
         let (base_url, server) = start_websocket_server(|mut socket| {
+            negotiate_current_api_options(&mut socket);
+
             let login = receive_json(&mut socket);
             assert_eq!(login["method"], "auth.login_with_api_key");
             assert_eq!(login["params"], json!(["api-key"]));

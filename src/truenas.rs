@@ -216,7 +216,31 @@ pub fn unlock_dataset(
                     });
                 }
             };
-            websocket::unlock_dataset(&mut connection, auth, dataset, secret, options)
+            match websocket::unlock_dataset(&mut connection, auth, dataset, secret, options) {
+                Ok(result) => Ok(result),
+                // JSON-RPC -32602 means the server rejected the request during
+                // argument validation, before the job could have been created.
+                // Older 25.04 JSON-RPC method schemas vary, while REST remains
+                // available there, so this is a safe compatibility fallback.
+                Err(websocket_error) if websocket::is_invalid_params_error(&websocket_error) => {
+                    unlock_dataset_rest(
+                        client,
+                        base_url,
+                        auth,
+                        dataset,
+                        secret,
+                        options,
+                        transport.rest_schema,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "WebSocket API rejected unlock parameters before dispatch ({}); REST fallback also failed",
+                            websocket_error
+                        )
+                    })
+                }
+                Err(websocket_error) => Err(websocket_error),
+            }
         }
     }
 }
@@ -322,7 +346,29 @@ pub fn lock_dataset(
                     });
                 }
             };
-            websocket::lock_dataset(&mut connection, auth, dataset, force_umount)
+            match websocket::lock_dataset(&mut connection, auth, dataset, force_umount) {
+                Ok(result) => Ok(result),
+                // See the equivalent unlock fallback above. An explicit
+                // invalid-parameters response is pre-dispatch and safe to retry
+                // through the legacy REST adapter.
+                Err(websocket_error) if websocket::is_invalid_params_error(&websocket_error) => {
+                    lock_dataset_rest(
+                        client,
+                        base_url,
+                        auth,
+                        dataset,
+                        force_umount,
+                        transport.rest_schema,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "WebSocket API rejected lock parameters before dispatch ({}); REST fallback also failed",
+                            websocket_error
+                        )
+                    })
+                }
+                Err(websocket_error) => Err(websocket_error),
+            }
         }
     }
 }
@@ -455,6 +501,9 @@ struct UnlockOptionsBody<'dataset, 'secret> {
 #[derive(Serialize)]
 struct UnlockDataset<'dataset, 'secret> {
     name: &'dataset str,
+    // TrueNAS 25.04's JSON-RPC schema requires this field even when false.
+    // Newer schemas also accept it as a per-dataset override.
+    force: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     passphrase: Option<&'secret str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -527,6 +576,7 @@ fn build_unlock_options_body<'dataset, 'secret>(
         key_file: false,
         datasets: vec![UnlockDataset {
             name: dataset,
+            force: options.force,
             passphrase,
             key,
         }],
@@ -889,6 +939,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
+    use tungstenite::{Message, accept};
 
     fn read_http_request(stream: &mut TcpStream) -> (String, String) {
         let mut bytes = Vec::new();
@@ -960,6 +1011,7 @@ mod tests {
                     "key_file": false,
                     "datasets": [{
                         "name": "tank/secure",
+                        "force": false,
                         "passphrase": "secret",
                     }],
                 },
@@ -987,6 +1039,7 @@ mod tests {
                     "key_file": false,
                     "datasets": [{
                         "name": "tank/secure",
+                        "force": false,
                         "key": "key-material",
                     }],
                 },
@@ -1070,6 +1123,99 @@ mod tests {
             let body: Value = serde_json::from_str(&body).unwrap();
             assert!(body.get("options").is_some());
             assert!(body.get("unlock_options").is_none());
+            send_http_response(
+                &mut rest_request,
+                "200 OK",
+                r#"{"unlocked":["tank/secure"],"failed":{}}"#,
+            );
+        });
+
+        let base_url = Url::parse(&format!("http://{}/", address)).unwrap();
+        let client = build_client(false).unwrap();
+        let result = unlock_dataset(
+            &client,
+            &base_url,
+            Auth::Basic {
+                username: "naslock",
+                password: "password",
+            },
+            "tank/secure",
+            UnlockSecret::Passphrase("secret"),
+            sample_unlock_options(),
+            TransportConfig {
+                protocol: TransportProtocol::Auto,
+                rest_schema: RestSchema::Auto,
+                websocket_api_version: "current",
+                skip_tls_verify: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.unlocked, ["tank/secure"]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn auto_transport_falls_back_to_rest_after_websocket_validation_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut websocket = accept(stream).unwrap();
+
+            let session_options: Value =
+                serde_json::from_str(websocket.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(session_options["method"], "core.set_options");
+            assert_eq!(session_options["params"][0]["legacy_jobs"], false);
+            websocket
+                .send(Message::text(
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": session_options["id"],
+                        "result": { "legacy_jobs": false },
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+
+            let login: Value =
+                serde_json::from_str(websocket.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(login["method"], "auth.login_ex");
+            websocket
+                .send(Message::text(
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": login["id"],
+                        "result": { "response_type": "SUCCESS" },
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+
+            let unlock: Value =
+                serde_json::from_str(websocket.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(unlock["method"], "pool.dataset.unlock");
+            websocket
+                .send(Message::text(
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": unlock["id"],
+                        "error": {
+                            "code": -32602,
+                            "message": "Invalid params",
+                            "data": { "reason": "legacy schema" },
+                        },
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            drop(websocket);
+
+            let (mut rest_request, _) = listener.accept().unwrap();
+            let (headers, body) = read_http_request(&mut rest_request);
+            assert!(headers.starts_with("POST /api/v2.0/pool/dataset/unlock HTTP/1.1"));
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["options"]["datasets"][0]["force"], false);
             send_http_response(
                 &mut rest_request,
                 "200 OK",

@@ -38,11 +38,13 @@ websocket_api_version = "current" # or an endpoint pin such as "v26.0"
 ```
 
 `protocol = "auto"` is the default. It probes the versioned JSON-RPC WebSocket
-endpoint at `/api/current` first. If the WebSocket connection cannot be
+endpoint at `/api/current` first and negotiates TrueNAS's current WebSocket
+job mode with `core.set_options`. If the WebSocket connection cannot be
 established, it safely falls back to REST before any unlock or lock request is
 sent. It never retries a mutating operation across transports after a socket
-has connected, because a timeout or connection failure at that point could
-leave the job running.
+has connected, except for an explicit JSON-RPC `-32602 Invalid params`
+validation rejection, which occurs before a job is created. A timeout or
+connection failure can leave the job running and is never retried.
 
 Use `protocol = "websocket"` to require JSON-RPC over WebSocket, or
 `protocol = "rest"` for a legacy appliance. `rest_schema = "auto"` tries the
