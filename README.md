@@ -1,16 +1,11 @@
 # naslock
 
-Unlock and lock TrueNAS/FreeNAS encrypted datasets using secrets stored in a KeePass database.
+Use KeePass to unlock Synology DSM encrypted volumes and to unlock or lock
+TrueNAS/FreeNAS encrypted datasets.
 
-## Overview
-
-`naslock` is a small CLI that:
-
-1. Prompts for your KeePass master password.
-2. Opens the KeePass database and reads:
-   - NAS auth credentials (username/password or API key).
-   - Dataset unlock secret (passphrase or key).
-3. Calls the appropriate TrueNAS API transport to unlock or lock a dataset.
+`naslock list` shows the volumes in your configuration. For an unlock or lock,
+`naslock` prompts for your KeePass master password, reads the credentials for
+the selected NAS, and sends the request to that NAS.
 
 ## Config
 
@@ -24,11 +19,61 @@ Override with `NASLOCK_CONFIG` or `--config`. If `.naslock.conf` exists in the c
 
 Use `-v` / `--verbose` to print the selected config path while it is loaded.
 
-See `config.example.toml` for a full example.
+See [config.example.toml](config.example.toml) for a configuration with both
+NAS types. Existing entries default to `backend = "truenas"`.
 
-### Transport selection
+### Synology encrypted volumes
 
-Each `[nas]` entry can choose its API transport:
+Use a [model that supports volume encryption](https://kb.synology.com/en-us/DSM/tutorial/Which_models_support_encrypted_volumes)
+with DSM 7.2 or later. Add the NAS and volume to your naslock configuration.
+
+```toml
+[nas.diskstation]
+backend = "synology"
+host = "https://nas.example:5001"
+auth_entry = "DSM Login"
+# prompt_otp = true
+
+[volume.archive]
+nas = "diskstation"
+volume_path = "/volume2"
+unlock_mode = "recovery_key"
+unlock_entry = "Volume 2 recovery key"
+# vault_entry = "Current DSM vault"
+```
+
+Run `naslock unlock archive`. Use a DSM account with permission to unlock the
+volume in Storage Manager. The login entry supplies `UserName` and `Password`.
+Set `prompt_otp = true` to enter a one-time code at login. Keep TLS verification
+enabled and specify the HTTPS port used by DSM.
+
+Use a whole volume path such as `/volume2`. Encrypted shared folders use a
+different interface. Keep all secrets in KeePass. The `auth_entry`,
+`unlock_entry`, and `vault_entry` settings contain only entry titles or UUIDs.
+
+| `unlock_mode` | What to put in KeePass |
+| --- | --- |
+| `recovery_key` | In the entry named by `unlock_entry`, store the text of the downloaded `.rkey` file. Leave it encoded. naslock uploads it from memory. |
+| `vault_password` | Store the volume's original vault password in the entry named by `unlock_entry`. This requires [DSM 7.3 or later and a compatible key vault](https://kb.synology.com/en-us/DSM/tutorial/How_to_upgrade_encryption_key_vault). |
+| `vault` | Omit `unlock_entry` and `vault_entry`. Ask DSM to use its connected key vault, for example after a remote vault becomes reachable again. |
+
+If Storage Manager also asks for the **current DSM vault password** to repair
+the vault, set `vault_entry` for that password. It can differ from the original
+password. If both are the same, set both entries to the same selector.
+`unlock_field` and `vault_field` each default to `Password`. See Synology's
+[manual unlock procedure](https://kb.synology.com/en-us/DSM/help/DSM/StorageManager/volume_create_volume?version=7).
+
+**Limitations.** DSM Storage Manager has no corresponding on-demand volume lock.
+`naslock lock archive` exits before prompting or connecting. The DSM backend
+uses the [DSM login API](https://kb.synology.com/en-us/DG/DSM_Login_Web_API_Guide/3)
+and Storage Manager's internal `SYNO.Storage.CGI.Volume` v1 interface. The
+latter can change with DSM updates. An accepted request may still be in progress.
+Check the volume in Storage Manager after an unlock or a connection failure.
+naslock never retries an unlock with another method.
+
+### TrueNAS transport selection
+
+Choose the API transport in each TrueNAS `[nas]` entry.
 
 ```toml
 # Defaults shown
@@ -67,6 +112,7 @@ Entries are referenced by **title** or **UUID**:
 
 ```bash
 naslock list
+naslock unlock archive
 naslock -v unlock tank-media
 naslock lock tank-media
 ```

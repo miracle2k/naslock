@@ -1,5 +1,5 @@
 use crate::truenas::{RestSchema, TransportProtocol};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use directories::BaseDirs;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -29,8 +29,20 @@ pub enum AuthMethod {
     ApiKey,
 }
 
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    #[default]
+    TrueNas,
+    Synology,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct NasConfig {
+    #[serde(default)]
+    pub backend: Backend,
+    #[serde(default)]
+    pub prompt_otp: bool,
     pub host: String,
     #[serde(default)]
     pub protocol: TransportProtocol,
@@ -64,6 +76,77 @@ pub enum UnlockMode {
 #[derive(Debug, Deserialize)]
 pub struct VolumeConfig {
     pub nas: String,
+    #[serde(flatten)]
+    pub target: VolumeTarget,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a TrueNAS dataset or a Synology volume_path with unlock_mode (vault, recovery_key or vault_password)"
+)]
+pub enum VolumeTarget {
+    Synology(SynologyVolume),
+    TrueNas(DatasetConfig),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SynologyVolume {
+    pub volume_path: String,
+    pub unlock_mode: SynologyMode,
+    pub unlock_entry: Option<String>,
+    #[serde(default = "default_password_field")]
+    pub unlock_field: String,
+    pub vault_entry: Option<String>,
+    #[serde(default = "default_password_field")]
+    pub vault_field: String,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SynologyMode {
+    Vault,
+    RecoveryKey,
+    VaultPassword,
+}
+
+impl SynologyVolume {
+    pub fn validate(&self, nas: &NasConfig) -> Result<()> {
+        ensure!(
+            matches!(nas.auth_method, AuthMethod::Basic),
+            "Synology requires basic auth with a DSM account"
+        );
+        ensure!(
+            nas.protocol == TransportProtocol::Auto
+                && nas.rest_schema == RestSchema::Auto
+                && nas.websocket_api_version == "current",
+            "TrueNAS transport options do not apply to Synology"
+        );
+        let number = self.volume_path.strip_prefix("/volume").unwrap_or_default();
+        ensure!(
+            !number.is_empty()
+                && !number.starts_with('0')
+                && number.bytes().all(|b| b.is_ascii_digit()),
+            "expected a Synology volume_path such as /volume1"
+        );
+        if self.unlock_mode == SynologyMode::Vault {
+            ensure!(
+                self.unlock_entry.is_none() && self.vault_entry.is_none(),
+                "vault mode uses the connected DSM key vault and takes no unlock_entry or vault_entry"
+            );
+        } else {
+            ensure!(
+                self.unlock_entry.is_some(),
+                "Synology recovery_key and vault_password require unlock_entry"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DatasetConfig {
     pub dataset: String,
     pub unlock_entry: String,
     #[serde(default = "default_password_field")]

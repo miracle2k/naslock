@@ -28,3 +28,24 @@ recursive = true
 force = false # unlock: force
 lock_force_umount = false # lock: force_umount
 toggle_attachments = true
+
+# Synology DSM encrypted volumes
+[nas."diskstation"]
+backend = "synology"
+host = "https://nas.example:5001"
+auth_entry = "DSM Login"
+# prompt_otp = true # Prompt for a DSM one-time code at login.
+
+[volume."archive"]
+nas = "diskstation"
+volume_path = "/volume2"
+unlock_mode = "recovery_key" # KeePass field contains the text of the .rkey file.
+unlock_entry = "Volume 2 recovery key"
+# unlock_field = "Password"
+# If DSM asks for the current password to repair the vault, also set
+# vault_entry = "Current DSM vault"
+# vault_field = "Password"
+
+# Other unlock modes
+# - "vault_password" reads the volume's original vault password from unlock_entry.
+# - "vault" uses the connected DSM vault. Omit unlock_entry and vault_entry.
