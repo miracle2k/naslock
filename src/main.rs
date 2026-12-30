@@ -8,8 +8,9 @@ mod test_http;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use config::{Backend, SynologyMode, VolumeTarget};
-use keepass_store::{ensure_non_empty, require_entry, required_field};
+use config::{SynologyVolumeMode, TargetKind};
+use keepass_store::{KeePassStore, ensure_non_empty, require_entry, required_field};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
@@ -17,7 +18,7 @@ use zeroize::Zeroizing;
 #[command(
     name = "naslock",
     version,
-    about = "Unlock Synology volumes or unlock and lock TrueNAS datasets using KeePass"
+    about = "Manage encrypted TrueNAS and Synology storage with KeePass"
 )]
 struct Cli {
     #[arg(short, long, env = "NASLOCK_CONFIG")]
@@ -30,12 +31,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List configured volumes.
-    List,
-    /// Unlock a TrueNAS dataset or Synology encrypted volume.
-    Unlock { volume: String },
-    /// Lock a TrueNAS dataset.
-    Lock { volume: String },
+    /// List configured targets.
+    List {
+        /// Show the NAS, resource and supported actions for each target.
+        #[arg(long)]
+        details: bool,
+    },
+    /// Unlock a TrueNAS dataset, Synology shared folder or Synology volume.
+    Unlock { target: String },
+    /// Lock a TrueNAS dataset or Synology shared folder.
+    Lock { target: String },
 }
 
 enum StoredAuth {
@@ -69,9 +74,9 @@ fn main() -> Result<()> {
     let cfg = config::Config::load(&config_path)?;
 
     match cli.command {
-        Command::List => list_volumes(&cfg),
-        Command::Unlock { volume } => run_volume(&cfg, &volume, Action::Unlock),
-        Command::Lock { volume } => run_volume(&cfg, &volume, Action::Lock),
+        Command::List { details } => list_targets(&cfg, details, io::stdout().lock()),
+        Command::Unlock { target } => run_target(&cfg, &target, Action::Unlock),
+        Command::Lock { target } => run_target(&cfg, &target, Action::Lock),
     }
 }
 
@@ -88,14 +93,35 @@ fn resolve_config_path(cli_path: Option<PathBuf>) -> Result<PathBuf> {
     config::default_config_path()
 }
 
-fn list_volumes(cfg: &config::Config) -> Result<()> {
-    let mut names: Vec<_> = cfg.volume.keys().collect();
-    names.sort_unstable();
-
-    for name in names {
-        println!("{}", name);
+fn list_targets(cfg: &config::Config, details: bool, mut out: impl Write) -> Result<()> {
+    if !details {
+        for name in cfg.targets.keys() {
+            writeln!(out, "{name}")?;
+        }
+        return Ok(());
     }
-
+    let mut rows = vec![["TARGET", "NAS", "TYPE", "RESOURCE", "ACTIONS"]];
+    for (name, target) in &cfg.targets {
+        let (kind, resource) = target.kind.description();
+        let actions = if target.kind.supports_lock() {
+            "lock, unlock"
+        } else {
+            "unlock only"
+        };
+        rows.push([name, &target.nas, kind, resource, actions]);
+    }
+    let widths = [0, 1, 2, 3].map(|col| {
+        rows.iter()
+            .map(|row| row[col].chars().count())
+            .max()
+            .unwrap_or(0)
+    });
+    for row in rows {
+        for (value, width) in row.iter().zip(widths) {
+            write!(out, "{value:width$}  ")?;
+        }
+        writeln!(out, "{}", row[4])?;
+    }
     Ok(())
 }
 
@@ -104,19 +130,19 @@ enum Action {
     Lock,
 }
 
-fn run_volume(cfg: &config::Config, volume_name: &str, action: Action) -> Result<()> {
-    let volume = cfg
-        .volume
-        .get(volume_name)
-        .with_context(|| format!("unknown volume '{}'", volume_name))?;
-    let nas = cfg
-        .nas
-        .get(&volume.nas)
-        .with_context(|| format!("unknown NAS '{}'", volume.nas))?;
+fn run_target(cfg: &config::Config, name: &str, action: Action) -> Result<()> {
+    let target = cfg
+        .targets
+        .get(name)
+        .with_context(|| format!("unknown target '{name}'"))?;
+    let nas = &cfg.nas[&target.nas];
+    ensure!(
+        !matches!(action, Action::Lock) || target.kind.supports_lock(),
+        "naslock does not support locking a whole Synology volume. To lock an encrypted shared folder, configure shared_folder."
+    );
 
-    match (nas.backend, &volume.target) {
-        (Backend::TrueNas, VolumeTarget::TrueNas(dataset)) => {
-            ensure!(!nas.prompt_otp, "prompt_otp is only supported for Synology");
+    match &target.kind {
+        TargetKind::Dataset(dataset) => {
             let store = open_store(cfg)?;
             let auth = load_auth(&store, nas)?;
             match action {
@@ -124,60 +150,61 @@ fn run_volume(cfg: &config::Config, volume_name: &str, action: Action) -> Result
                 Action::Lock => lock_dataset(dataset, nas, &auth),
             }
         }
-        (Backend::Synology, VolumeTarget::Synology(volume)) => match action {
-            Action::Unlock => unlock_synology(cfg, volume, nas),
-            Action::Lock => {
-                bail!("Synology DSM does not support locking an encrypted volume on demand")
+        TargetKind::SharedFolder(folder) => with_dsm(cfg, nas, |dsm, login, store| {
+            let name = &folder.shared_folder;
+            match action {
+                Action::Unlock => {
+                    let key = read_secret(store, &folder.unlock_entry, &folder.unlock_field)?;
+                    dsm.mount_folder(login, name, &key)?;
+                    println!("unlocked Synology shared folder {name}");
+                }
+                Action::Lock => {
+                    dsm.unmount_folder(login, name, || confirm_service_pause(name))?;
+                    println!("locked Synology shared folder {name}");
+                }
             }
-        },
-        (Backend::Synology, _) => bail!("expected volume_path for a Synology NAS"),
-        (Backend::TrueNas, _) => bail!("volume_path requires backend = \"synology\" on the NAS"),
+            Ok(())
+        }),
+        TargetKind::Volume(volume) => with_dsm(cfg, nas, |dsm, login, store| {
+            unlock_synology_volume(dsm, login, store, volume)
+        }),
     }
 }
 
-fn open_store(cfg: &config::Config) -> Result<keepass_store::KeePassStore> {
+fn confirm_service_pause(name: &str) -> Result<()> {
+    ensure!(
+        io::stdin().is_terminal(),
+        "DSM would pause services. Run interactively to confirm."
+    );
+    eprint!("DSM may pause services that use {name}. Continue locking the folder? [y/N] ");
+    io::stderr().flush()?;
+    let mut reply = String::new();
+    io::stdin().read_line(&mut reply)?;
+    ensure!(
+        matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+        "lock cancelled"
+    );
+    Ok(())
+}
+
+fn open_store(cfg: &config::Config) -> Result<KeePassStore> {
     let master_password = Zeroizing::new(rpassword::prompt_password("KeePass password: ")?);
-    keepass_store::KeePassStore::open(
+    KeePassStore::open(
         &cfg.keepass.path,
         cfg.keepass.key_file.as_deref(),
         master_password.as_str(),
     )
 }
 
-fn unlock_synology(
+fn with_dsm(
     cfg: &config::Config,
-    volume: &config::SynologyVolume,
     nas: &config::NasConfig,
+    run: impl FnOnce(&synology::Dsm, synology::Login<'_>, &KeePassStore) -> Result<()>,
 ) -> Result<()> {
-    volume.validate(nas)?;
     let dsm = synology::Dsm::new(&nas.host, nas.skip_tls_verify)?;
     let store = open_store(cfg)?;
     let StoredAuth::Basic { username, password } = load_auth(&store, nas)? else {
         bail!("Synology requires basic auth with a DSM account");
-    };
-    let read_secret = |entry: &str, field: &str| -> Result<Zeroizing<String>> {
-        let value = required_field(require_entry(&store, entry)?, field, entry)?;
-        ensure_non_empty(value.as_str(), "DSM volume secret")?;
-        Ok(value)
-    };
-    let key = volume
-        .unlock_entry
-        .as_deref()
-        .map(|entry| read_secret(entry, &volume.unlock_field))
-        .transpose()?;
-    let vault_password = volume
-        .vault_entry
-        .as_deref()
-        .map(|entry| read_secret(entry, &volume.vault_field))
-        .transpose()?;
-    let method = match volume.unlock_mode {
-        SynologyMode::Vault => synology::Unlock::Vault,
-        SynologyMode::RecoveryKey => {
-            synology::Unlock::RecoveryKey(key.as_ref().context("missing recovery key")?)
-        }
-        SynologyMode::VaultPassword => {
-            synology::Unlock::VaultPassword(key.as_ref().context("missing vault password")?)
-        }
     };
     let otp = if nas.prompt_otp {
         let code = Zeroizing::new(rpassword::prompt_password("DSM one-time code: ")?);
@@ -191,7 +218,41 @@ fn unlock_synology(
         password: &password,
         otp: otp.as_ref().map(|code| code.as_str()),
     };
-    dsm.unlock(
+    run(&dsm, login, &store)
+}
+
+fn read_secret(store: &KeePassStore, entry: &str, field: &str) -> Result<Zeroizing<String>> {
+    let value = required_field(require_entry(store, entry)?, field, entry)?;
+    ensure_non_empty(&value, "unlock secret")?;
+    Ok(value)
+}
+
+fn unlock_synology_volume(
+    dsm: &synology::Dsm,
+    login: synology::Login<'_>,
+    store: &KeePassStore,
+    volume: &config::SynologyVolume,
+) -> Result<()> {
+    let key = volume
+        .unlock_entry
+        .as_deref()
+        .map(|entry| read_secret(store, entry, &volume.unlock_field))
+        .transpose()?;
+    let vault_password = volume
+        .vault_entry
+        .as_deref()
+        .map(|entry| read_secret(store, entry, &volume.vault_field))
+        .transpose()?;
+    let method = match volume.unlock_mode {
+        SynologyVolumeMode::Vault => synology::VolumeUnlock::Vault,
+        SynologyVolumeMode::RecoveryKey => {
+            synology::VolumeUnlock::RecoveryKey(key.as_ref().context("missing recovery key")?)
+        }
+        SynologyVolumeMode::VaultPassword => {
+            synology::VolumeUnlock::VaultPassword(key.as_ref().context("missing vault password")?)
+        }
+    };
+    dsm.unlock_volume(
         login,
         &volume.volume_path,
         method,
@@ -205,38 +266,33 @@ fn unlock_synology(
 }
 
 fn unlock_dataset(
-    volume: &config::DatasetConfig,
+    dataset: &config::DatasetConfig,
     nas: &config::NasConfig,
-    store: &keepass_store::KeePassStore,
+    store: &KeePassStore,
     stored_auth: &StoredAuth,
 ) -> Result<()> {
-    let unlock_entry = require_entry(store, &volume.unlock_entry)?;
-
-    let unlock_secret_value =
-        required_field(unlock_entry, &volume.unlock_field, &volume.unlock_entry)?;
-    ensure_non_empty(unlock_secret_value.as_str(), "unlock secret")?;
-
-    let unlock_secret = match volume.unlock_mode {
-        config::UnlockMode::Passphrase => {
+    let unlock_secret_value = read_secret(store, &dataset.unlock_entry, &dataset.unlock_field)?;
+    let unlock_secret = match dataset.unlock_mode {
+        config::DatasetUnlockMode::Passphrase => {
             truenas::UnlockSecret::Passphrase(unlock_secret_value.as_str())
         }
-        config::UnlockMode::Key => truenas::UnlockSecret::Key(unlock_secret_value.as_str()),
+        config::DatasetUnlockMode::Key => truenas::UnlockSecret::Key(unlock_secret_value.as_str()),
     };
 
     let client = truenas::build_client(nas.skip_tls_verify)?;
     let base_url = truenas::parse_base_url(&nas.host)?;
 
     let options = truenas::UnlockOptions {
-        recursive: volume.recursive,
-        force: volume.force,
-        toggle_attachments: volume.toggle_attachments,
+        recursive: dataset.recursive,
+        force: dataset.force,
+        toggle_attachments: dataset.toggle_attachments,
     };
 
     let result = truenas::unlock_dataset(
         &client,
         &base_url,
         stored_auth.as_auth(),
-        &volume.dataset,
+        &dataset.dataset,
         unlock_secret,
         options,
         transport_config(nas),
@@ -274,7 +330,7 @@ fn unlock_dataset(
 }
 
 fn lock_dataset(
-    volume: &config::DatasetConfig,
+    dataset: &config::DatasetConfig,
     nas: &config::NasConfig,
     stored_auth: &StoredAuth,
 ) -> Result<()> {
@@ -285,8 +341,8 @@ fn lock_dataset(
         &client,
         &base_url,
         stored_auth.as_auth(),
-        &volume.dataset,
-        volume.lock_force_umount,
+        &dataset.dataset,
+        dataset.lock_force_umount,
         transport_config(nas),
     )?;
 
@@ -301,7 +357,7 @@ fn lock_dataset(
     }
 
     if result.locked {
-        println!("locked dataset: {}", volume.dataset);
+        println!("locked dataset: {}", dataset.dataset);
         return Ok(());
     }
 
@@ -323,7 +379,7 @@ fn transport_config(nas: &config::NasConfig) -> truenas::TransportConfig<'_> {
     }
 }
 
-fn load_auth(store: &keepass_store::KeePassStore, nas: &config::NasConfig) -> Result<StoredAuth> {
+fn load_auth(store: &KeePassStore, nas: &config::NasConfig) -> Result<StoredAuth> {
     let auth_entry = require_entry(store, &nas.auth_entry)?;
 
     let stored_auth = match nas.auth_method {
@@ -349,19 +405,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixed_config_keeps_truenas_defaults_and_rejects_dsm_lock_before_keepass() {
+    fn list_preserves_names_and_shows_supported_actions_on_request() {
         let cfg: config::Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
-        assert_eq!(cfg.nas["home"].backend, Backend::TrueNas);
+        let mut out = Vec::new();
+        list_targets(&cfg, false, &mut out).unwrap();
+        assert_eq!(out, b"archive\nphotos\ntank-media\n");
+        out.clear();
+        list_targets(&cfg, true, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let rows: Vec<_> = text
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "TARGET NAS TYPE RESOURCE ACTIONS",
+                "archive diskstation Synology volume /volume2 unlock only",
+                "photos diskstation Synology shared folder Family Photos lock, unlock",
+                "tank-media home TrueNAS dataset tank/media lock, unlock",
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_config_keeps_truenas_defaults_and_rejects_volume_lock_before_keepass() {
+        let cfg: config::Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        assert_eq!(cfg.nas["home"].backend, config::Backend::TrueNas);
         assert!(matches!(
-            cfg.volume["tank-media"].target,
-            VolumeTarget::TrueNas(_)
+            cfg.targets["tank-media"].kind,
+            TargetKind::Dataset(_)
         ));
-        let VolumeTarget::Synology(ref volume) = cfg.volume["archive"].target else {
+        let TargetKind::Volume(ref volume) = cfg.targets["archive"].kind else {
             panic!("expected Synology volume");
         };
-        volume.validate(&cfg.nas["diskstation"]).unwrap();
         assert_eq!(volume.unlock_field, "Password");
-        let error = run_volume(&cfg, "archive", Action::Lock).unwrap_err();
+        let error = run_target(&cfg, "archive", Action::Lock).unwrap_err();
         assert!(error.to_string().contains("does not support locking"));
     }
 
@@ -396,8 +475,7 @@ mod tests {
                 "vault mode",
             ),
         ] {
-            let cfg: config::Config = toml::from_str(&config.replace(from, to)).unwrap();
-            let error = run_volume(&cfg, "archive", Action::Unlock).unwrap_err();
+            let error = toml::from_str::<config::Config>(&config.replace(from, to)).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
     }

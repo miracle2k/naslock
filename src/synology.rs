@@ -1,12 +1,16 @@
+mod shared_folder;
+mod volume;
+
+pub use volume::VolumeUnlock;
+
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::blocking::{Client, RequestBuilder, multipart};
+use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use serde_json::Value;
 use std::time::Duration;
 use url::Url;
 
 const AUTH: &str = "SYNO.API.Auth";
-const VOLUME: &str = "SYNO.Storage.CGI.Volume";
 const SESSION: &str = "naslock";
 
 pub struct Dsm {
@@ -18,12 +22,6 @@ pub struct Login<'a> {
     pub username: &'a str,
     pub password: &'a str,
     pub otp: Option<&'a str>,
-}
-
-pub enum Unlock<'a> {
-    Vault,
-    RecoveryKey(&'a str),
-    VaultPassword(&'a str),
 }
 
 impl Dsm {
@@ -56,18 +54,23 @@ impl Dsm {
         Ok(Self { client, endpoint })
     }
 
-    pub fn unlock(
+    fn post(&self, headers: &HeaderMap) -> RequestBuilder {
+        self.client
+            .post(self.endpoint.clone())
+            .headers(headers.clone())
+    }
+
+    fn with_session(
         &self,
         login: Login<'_>,
-        path: &str,
-        method: Unlock<'_>,
-        vault_password: Option<&str>,
+        required: &[&str],
+        operation: impl FnOnce(&HeaderMap) -> Result<()>,
     ) -> Result<()> {
-        self.check_apis()?;
+        self.check_apis(required)?;
         let headers = self.login(login)?;
-        let result = self.send_unlock(&headers, path, method, vault_password);
+        let result = operation(&headers);
 
-        // A failed logout must never cause a second unlock or hide its outcome.
+        // A failed logout must never cause a second mutation or hide its outcome.
         if let Err(error) = self.logout(headers) {
             eprintln!("warning: {error:#}");
         }
@@ -89,16 +92,18 @@ impl Dsm {
         Ok(())
     }
 
-    fn check_apis(&self) -> Result<()> {
+    fn check_apis(&self, required: &[&str]) -> Result<()> {
+        let query = format!("{AUTH},{}", required.join(","));
         let request = self.client.post(self.endpoint.clone()).form(&[
             ("api", "SYNO.API.Info"),
             ("version", "1"),
             ("method", "query"),
-            ("query", "SYNO.API.Auth,SYNO.Storage.CGI.Volume"),
+            ("query", query.as_str()),
         ]);
         let apis = send(request, "API discovery")?;
         // Only send credentials to the configured origin and known DSM endpoint.
-        for (api, version) in [(AUTH, 6), (VOLUME, 1)] {
+        for (api, version) in std::iter::once((AUTH, 6)).chain(required.iter().map(|&api| (api, 1)))
+        {
             let info = &apis[api];
             ensure!(
                 info["path"] == "entry.cgi"
@@ -141,61 +146,6 @@ impl Dsm {
         }
         Ok(headers)
     }
-
-    fn send_unlock(
-        &self,
-        headers: &HeaderMap,
-        path: &str,
-        method: Unlock<'_>,
-        vault_password: Option<&str>,
-    ) -> Result<()> {
-        let request = self
-            .client
-            .post(self.endpoint.clone())
-            .headers(headers.clone());
-        let request = match method {
-            Unlock::RecoveryKey(key) => {
-                // DSM takes the original .rkey file and a raw path in multipart data.
-                // Only the non-secret API routing fields belong in the query.
-                let file = multipart::Part::text(key.trim_end_matches(['\r', '\n']).to_owned())
-                    .file_name("volume.rkey")
-                    .mime_str("application/octet-stream")?;
-                let mut form = multipart::Form::new()
-                    .part("recovery_key_file_path", file)
-                    .text("vol_path", path.to_owned());
-                if let Some(password) = vault_password {
-                    form = form.text("vault_passwd", password.to_owned());
-                }
-                request
-                    .query(&[
-                        ("api", VOLUME),
-                        ("version", "1"),
-                        ("method", "unlock_by_recovery_key"),
-                    ])
-                    .multipart(form)
-            }
-            Unlock::Vault | Unlock::VaultPassword(_) => {
-                // Storage Manager uses JSON string values inside URL-encoded forms.
-                let mut fields = vec![
-                    ("api", VOLUME.to_owned()),
-                    ("version", "1".to_owned()),
-                    ("vol_path", serde_json::to_string(path)?),
-                ];
-                if let Unlock::VaultPassword(password) = method {
-                    fields.push(("method", "unlock_by_vault_password_key".to_owned()));
-                    fields.push(("vault_password_key", serde_json::to_string(password)?));
-                    if let Some(current) = vault_password {
-                        fields.push(("vault_passwd", serde_json::to_string(current)?));
-                    }
-                } else {
-                    fields.push(("method", "unlock_by_vault".to_owned()));
-                }
-                request.form(&fields)
-            }
-        };
-        send(request, "volume unlock")?;
-        Ok(())
-    }
 }
 
 fn sensitive_header(value: &str) -> Result<HeaderValue> {
@@ -228,10 +178,10 @@ fn send(request: RequestBuilder, action: &str) -> Result<Value> {
                 ("login", 404) => "invalid one-time code",
                 (_, 102..=104) => "API or method unavailable on this DSM version",
                 (_, 105) | ("login", 402) => "insufficient DSM permissions",
-                _ if error["errors"]["passwd_for_unlock_invalid"] == true => {
+                ("volume unlock", _) if error["errors"]["passwd_for_unlock_invalid"] == true => {
                     "invalid volume key or password"
                 }
-                _ if error["errors"]["passwd_invalid"] == true => {
+                ("volume unlock", _) if error["errors"]["passwd_invalid"] == true => {
                     "check the current vault password (vault_entry)"
                 }
                 _ => "request rejected",

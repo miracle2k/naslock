@@ -2,8 +2,11 @@
 path = "/path/to/passwords.kdbx"
 # key_file = "/path/to/passwords.key"
 
-[nas."home"]
-host = "https://truenas.local"
+# A NAS defines how to connect. A target names the resource for lock or unlock.
+# Use exactly one of dataset, shared_folder, or volume_path per target.
+[nas.home]
+backend = "truenas" # Default when omitted.
+host = "https://truenas.example"
 # auto tries /api/current over WebSocket, then safely falls back to REST v2.
 # Use "rest" or "websocket" to force one transport.
 protocol = "auto"
@@ -18,7 +21,7 @@ username_field = "UserName"
 password_field = "Password"
 skip_tls_verify = false
 
-[volume."tank-media"]
+[target.tank-media]
 nas = "home"
 dataset = "tank/media"
 unlock_entry = "ZFS media key"
@@ -29,14 +32,22 @@ force = false # unlock: force
 lock_force_umount = false # lock: force_umount
 toggle_attachments = true
 
-# Synology DSM encrypted volumes
-[nas."diskstation"]
+[nas.diskstation]
 backend = "synology"
 host = "https://nas.example:5001"
 auth_entry = "DSM Login"
 # prompt_otp = true # Prompt for a DSM one-time code at login.
 
-[volume."archive"]
+# Synology encrypted shared folder. Use the exact name from Control Panel.
+# naslock unlock photos mounts the folder. naslock lock photos unmounts it.
+[target.photos]
+nas = "diskstation"
+shared_folder = "Family Photos"
+unlock_entry = "Photos key" # KeePass entry holding the folder passphrase
+# unlock_field = "Password"
+
+# Synology whole volume. Storage Manager supports unlocking only.
+[target.archive]
 nas = "diskstation"
 volume_path = "/volume2"
 unlock_mode = "recovery_key" # KeePass field contains the text of the .rkey file.
@@ -46,6 +57,6 @@ unlock_entry = "Volume 2 recovery key"
 # vault_entry = "Current DSM vault"
 # vault_field = "Password"
 
-# Other unlock modes
+# Other whole-volume unlock modes
 # - "vault_password" reads the volume's original vault password from unlock_entry.
 # - "vault" uses the connected DSM vault. Omit unlock_entry and vault_entry.

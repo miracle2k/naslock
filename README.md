@@ -1,11 +1,33 @@
 # naslock
 
-Use KeePass to unlock Synology DSM encrypted volumes and to unlock or lock
-TrueNAS/FreeNAS encrypted datasets.
+Use KeePass to lock and unlock TrueNAS datasets and Synology encrypted shared
+folders. You can also unlock a whole Synology encrypted volume.
 
-`naslock list` shows the volumes in your configuration. For an unlock or lock,
-`naslock` prompts for your KeePass master password, reads the credentials for
-the selected NAS, and sends the request to that NAS.
+## Choose a target
+
+A **NAS** defines the connection and login. A **target** names the storage
+resource that a command acts on. Choose exactly one resource per target.
+
+| Resource | Setting | `unlock` | `lock` |
+| --- | --- | --- | --- |
+| TrueNAS / FreeNAS dataset | `dataset = "tank/media"` | Unlock the ZFS dataset | Lock the dataset |
+| Synology encrypted shared folder | `shared_folder = "Family Photos"` | Mount the folder | Unmount the folder |
+| Synology encrypted volume | `volume_path = "/volume2"` | Ask Storage Manager to unlock the volume | Unavailable |
+
+On TrueNAS, specify the dataset behind the share. Locking it affects all
+shares that use that dataset. On Synology, choose **shared folder** to control
+one encrypted folder while the rest of its volume stays available. A volume
+can contain multiple shared folders and packages.
+
+```bash
+naslock list
+naslock list --details
+naslock unlock photos
+naslock lock photos
+```
+
+`list` prints one target name per line. Add `--details` to see each NAS,
+resource and supported actions. Both forms work offline without opening KeePass.
 
 ## Config
 
@@ -15,26 +37,66 @@ Default config location:
 - Linux: `~/.config/naslock/config.toml`
 - Windows: `%APPDATA%\\naslock\\config.toml`
 
-Override with `NASLOCK_CONFIG` or `--config`. If `.naslock.conf` exists in the current directory, it takes precedence.
+naslock looks for a configuration in this order. It uses the first match.
+
+1. The path supplied with `--config`
+2. The path in `NASLOCK_CONFIG`
+3. `.naslock.conf` in the current directory
+4. The default location for your operating system
 
 Use `-v` / `--verbose` to print the selected config path while it is loaded.
 
-See [config.example.toml](config.example.toml) for a configuration with both
-NAS types. Existing entries default to `backend = "truenas"`.
-
-### Synology encrypted volumes
-
-Use a [model that supports volume encryption](https://kb.synology.com/en-us/DSM/tutorial/Which_models_support_encrypted_volumes)
-with DSM 7.2 or later. Add the NAS and volume to your naslock configuration.
+### Example with a Synology shared folder
 
 ```toml
+[keepass]
+path = "/path/to/passwords.kdbx"
+
 [nas.diskstation]
 backend = "synology"
 host = "https://nas.example:5001"
 auth_entry = "DSM Login"
 # prompt_otp = true
 
-[volume.archive]
+[target.photos]
+nas = "diskstation"
+shared_folder = "Family Photos"
+unlock_entry = "Photos key"
+# unlock_field = "Password"
+```
+
+Use the name after `target.` on the command line. In this example,
+`naslock unlock photos` mounts **Family Photos**. Copy the exact folder name
+from **Control Panel → Shared Folder**, without a volume path or subdirectory.
+
+- Store the DSM account in the `UserName` and `Password` fields of **DSM Login**.
+  The account needs permission to manage the folder. Enable `prompt_otp` for
+  a one-time code. Use HTTPS with certificate verification enabled.
+- Store the folder's **encryption passphrase** in the `Password` field of
+  **Photos key**. Use `unlock_field` for a custom field. Keep the secrets
+  in KeePass and put only entry titles or UUIDs in the configuration.
+- `naslock lock photos` needs only the DSM login. It checks whether DSM can
+  unmount the folder and asks for confirmation if services may pause.
+  If DSM blocks the operation or requires further review, check Control Panel.
+
+naslock checks the folder's encryption and mount state before and after a
+change. It skips a request if the folder is already in the requested state.
+It does not enable or remove encryption. See Synology's
+[guide to encrypted shared folders](https://kb.synology.com/en-global/DSM/help/DSM/AdminCenter/file_share_key_manager).
+
+See [config.example.toml](config.example.toml) for all three target types.
+Existing `[volume.name]` and `[volumes.name]` entries still work alongside
+`[target.name]`. Use unique names across sections. A NAS without a `backend`
+setting defaults to `truenas`.
+
+### Synology encrypted volumes
+
+For a [model that supports volume encryption](https://kb.synology.com/en-us/DSM/tutorial/Which_models_support_encrypted_volumes)
+running DSM 7.2 or later, add a separate target to the same configuration.
+The DSM account needs permission to unlock the volume in Storage Manager.
+
+```toml
+[target.archive]
 nas = "diskstation"
 volume_path = "/volume2"
 unlock_mode = "recovery_key"
@@ -42,14 +104,7 @@ unlock_entry = "Volume 2 recovery key"
 # vault_entry = "Current DSM vault"
 ```
 
-Run `naslock unlock archive`. Use a DSM account with permission to unlock the
-volume in Storage Manager. The login entry supplies `UserName` and `Password`.
-Set `prompt_otp = true` to enter a one-time code at login. Keep TLS verification
-enabled and specify the HTTPS port used by DSM.
-
-Use a whole volume path such as `/volume2`. Encrypted shared folders use a
-different interface. Keep all secrets in KeePass. The `auth_entry`,
-`unlock_entry`, and `vault_entry` settings contain only entry titles or UUIDs.
+Run `naslock unlock archive` with one of the following methods.
 
 | `unlock_mode` | What to put in KeePass |
 | --- | --- |
@@ -63,13 +118,19 @@ password. If both are the same, set both entries to the same selector.
 `unlock_field` and `vault_field` each default to `Password`. See Synology's
 [manual unlock procedure](https://kb.synology.com/en-us/DSM/help/DSM/StorageManager/volume_create_volume?version=7).
 
-**Limitations.** DSM Storage Manager has no corresponding on-demand volume lock.
-`naslock lock archive` exits before prompting or connecting. The DSM backend
-uses the [DSM login API](https://kb.synology.com/en-us/DG/DSM_Login_Web_API_Guide/3)
-and Storage Manager's internal `SYNO.Storage.CGI.Volume` v1 interface. The
-latter can change with DSM updates. An accepted request may still be in progress.
-Check the volume in Storage Manager after an unlock or a connection failure.
-naslock never retries an unlock with another method.
+DSM normally unlocks encrypted volumes at startup when the key vault is
+available. [DSM can start with a locked volume](https://global.download.synology.com/download/Document/Software/WhitePaper/Package/StorageManager/All/enu/Synology_Volume_Encryption_White_Paper_enu.pdf#page=9).
+Files and packages on that volume stay unavailable until you unlock it.
+
+Storage Manager has no corresponding on-demand volume lock.
+`naslock lock archive` exits before prompting or connecting. A volume unlock
+may still be in progress when DSM accepts it. Check Storage Manager after
+an unlock or a connection failure.
+
+Both Synology target types use the [DSM login API](https://kb.synology.com/en-us/DG/DSM_Login_Web_API_Guide/3).
+The internal folder (`SYNO.Core.Share`, `SYNO.Core.Share.Crypto`) and volume
+(`SYNO.Storage.CGI.Volume`) interfaces can change with DSM updates. naslock
+does not retry a failed DSM operation automatically.
 
 ### TrueNAS transport selection
 
@@ -107,15 +168,6 @@ Entries are referenced by **title** or **UUID**:
 - Title (default): `NAS Login`
 - UUID: `uuid:3d6f0b0c-6f7a-4c72-9d1b-badbeefcafe0`
 - Force title: `title:NAS Login`
-
-## Usage
-
-```bash
-naslock list
-naslock unlock archive
-naslock -v unlock tank-media
-naslock lock tank-media
-```
 
 ## Install
 
